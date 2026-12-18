@@ -1,0 +1,7 @@
+# UPGRADE CHECKLIST — Vấn Đạo Trường Sinh 3D
+
+- [x] **GIAI ĐOẠN 1:** Chỉnh lại tốc độ di chuyển & bay — mặc định tốc độ phàm nhân / hành trình êm ái, CHỈ bộc phát cực tốc cảnh giới khi giữ `Shift` (kèm hiệu ứng vòng khí nén, tàn ảnh, Dynamic FOV & speed lines, đồng bộ Mobile joystick >88% + nút Bộc Phát).
+- [x] **GIAI ĐOẠN 2:** Thiết kế siêu gọn khung thông tin nhân vật góc trên trái (230–260px × 78–96px, 3 hàng nén gọn, nút mở rộng `▾` mặc định ĐÓNG, gọn tối đa cho Mobile).
+- [x] **GIAI ĐOẠN 3:** Xây dựng thanh chiêu thức 9 ô tùy chỉnh (`1`–`9`), click trái thi triển, click phải / nút "Xếp Chiêu" mở popup gán/hoán đổi/bỏ trống/mặc định, gán nhanh bằng phím `1`–`9`, bảo vệ phím hệ thống, lưu `localStorage` + migrate save cũ, cập nhật Hướng Dẫn (`H`).
+- [x] **GIAI ĐOẠN 4:** Hệ thống nhắm chiêu chuẩn xác 100% theo con trỏ chuột (`resolveCursorAimTarget` + Raycaster + Tâm Chỉ Hướng 3D tinh tế), áp dụng đồng bộ cho TOÀN BỘ chiêu thức bao gồm cả 3 Đại Thần Thông V/G/X (giữ nguyên 100% đồ họa 3 đại chiêu, chỉ sửa tọa độ/hướng), tách bạch khỏi Khóa Mục Tiêu (`Tab`/`Q`).
+- [x] **GIAI ĐOẠN 5:** Đại tu siêu hiệu ứng AAA (Shader GLSL, độ lực, Hit-Stop, Camera Trauma, hố dấu tích, Object Pooling/dispose sạch 0 leak, đồng bộ PvP) cho TẤT CẢ chiêu còn lại (Combo 3 nhịp + Thập Tự Trảm, Thanh Liên, Phật Nộ Hỏa Liên, Vạn Kiếm, Kiếm Khai Thiên Môn, Tru Tiên Tứ Kiếm Trận, Xích Diễm Phần Thiên, Lục Đạo Luân Hồi Quyền, Côn Bằng Bảo Thuật, Vạn Hồn Phiên, Độn Pháp/Hành Tự Bí, Xuân Thu Thiền, Dị Tượng, Tha Hóa Tự Tại) + Build sạch 0 lỗi + Kiểm thử chụp ảnh trình duyệt.

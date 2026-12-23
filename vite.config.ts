@@ -7,9 +7,12 @@ import type { Duplex } from 'stream';
 import { defineConfig, type Plugin, type ViteDevServer } from 'vite';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  computeClashTapDelta,
   isValidRoomCode,
+  sanitizeClashInit,
   sanitizeConfig,
   sanitizeProfile,
+  sanitizeSkillCastContext,
   sanitizeText,
   SlidingWindowRateLimiter,
   stripDangerousKeys,
@@ -30,13 +33,50 @@ interface OpenWorldPeerSlot {
   x: number;
   y: number;
   z: number;
+  vx: number;
+  vy: number;
+  vz: number;
   yaw: number;
   hp: number;
   maxHp: number;
   isFlying: boolean;
+  isMoving: boolean;
+  isSprinting: boolean;
+  isJumping: boolean;
+  isMeditating: boolean;
+  isMounted: boolean;
+  phenomenonActive: boolean;
   pkEnabled: boolean;
+  daoPath: string;
+  flameCount: number;
   swordHex: number;
   updatedAt: number;
+  lastSkillCastAt: Map<string, number>;
+}
+
+interface ServerClashSession {
+  clashId: string;
+  channel: 'OVERWORLD_GLOBAL' | string; // roomCode if Arena
+  castIdA: string;
+  castIdB: string;
+  casterA: string;
+  casterB: string;
+  wsA: WebSocket;
+  wsB: WebSocket;
+  nameA: string;
+  nameB: string;
+  midpoint: [number, number, number];
+  colorA: number;
+  colorB: number;
+  powerA: number;
+  powerB: number;
+  skillNameA: string;
+  skillNameB: string;
+  progress: number; // -1.0 (B wins) .. +1.0 (A wins)
+  startedAt: number;
+  durationMs: number;
+  tapTimestampsA: number[];
+  tapTimestampsB: number[];
 }
 
 interface PvpSlot {
@@ -101,9 +141,11 @@ function createPvpLanRelayPlugin(): Plugin {
   const socketToMeta = new Map<WebSocket, { roomCode: string; role: 'host' | 'guest'; peerId: string }>();
   const worldPeers = new Map<WebSocket, OpenWorldPeerSlot>();
   const worldPeerById = new Map<string, OpenWorldPeerSlot>();
+  const activeClashes = new Map<string, ServerClashSession>();
+  const clashPairDedupe = new Map<string, number>(); // sorted pairKey -> timestamp
   const aliveSockets = new WeakMap<WebSocket, boolean>();
-  const socketRateLimiter = new SlidingWindowRateLimiter(75, 1000, 5);
-  const ipRateLimiter = new SlidingWindowRateLimiter(150, 1000, 8);
+  const socketRateLimiter = new SlidingWindowRateLimiter(110, 1000, 6);
+  const ipRateLimiter = new SlidingWindowRateLimiter(240, 1000, 10);
 
   const broadcastWorld = (senderWs: WebSocket | null, payload: Record<string, unknown>): void => {
     for (const [peerWs] of worldPeers.entries()) {
@@ -112,12 +154,67 @@ function createPvpLanRelayPlugin(): Plugin {
     }
   };
 
+  const broadcastClashPayload = (session: ServerClashSession, payload: Record<string, unknown>): void => {
+    if (session.channel === 'OVERWORLD_GLOBAL') {
+      broadcastWorld(null, payload);
+    } else {
+      sendJson(session.wsA, payload);
+      sendJson(session.wsB, payload);
+    }
+  };
+
+  const abortClashesForPeer = (peerId: string, reason: string): void => {
+    for (const [clashId, session] of activeClashes.entries()) {
+      if (session.casterA === peerId || session.casterB === peerId) {
+        activeClashes.delete(clashId);
+        broadcastClashPayload(session, {
+          type: 'CLASH_ABORT',
+          clashId,
+          reason,
+        });
+      }
+    }
+  };
+
+  const serializePeer = (slot: OpenWorldPeerSlot) => ({
+    peerId: slot.peerId,
+    daoName: slot.daoName,
+    realmLabel: slot.realmLabel,
+    realmIndex: slot.realmIndex,
+    isImmortal: slot.isImmortal,
+    x: slot.x,
+    y: slot.y,
+    z: slot.z,
+    vx: slot.vx,
+    vy: slot.vy,
+    vz: slot.vz,
+    yaw: slot.yaw,
+    hp: slot.hp,
+    maxHp: slot.maxHp,
+    isFlying: slot.isFlying,
+    isMoving: slot.isMoving,
+    isSprinting: slot.isSprinting,
+    isJumping: slot.isJumping,
+    isMeditating: slot.isMeditating,
+    isMounted: slot.isMounted,
+    phenomenonActive: slot.phenomenonActive,
+    pkEnabled: slot.pkEnabled,
+    daoPath: slot.daoPath,
+    flameCount: slot.flameCount,
+    swordHex: slot.swordHex,
+  });
+
   const detachWorldPeer = (ws: WebSocket): void => {
     const slot = worldPeers.get(ws);
     if (!slot) return;
     worldPeers.delete(ws);
     worldPeerById.delete(slot.peerId);
-    broadcastWorld(ws, { type: 'WORLD_PEER_LEFT', peerId: slot.peerId });
+    abortClashesForPeer(slot.peerId, 'Đối thủ đã rời Thế Giới Mở — Hủy Đấu Chiêu an toàn!');
+    broadcastWorld(ws, {
+      type: 'WORLD_PEER_LEFT',
+      peerId: slot.peerId,
+      onlineCount: worldPeers.size,
+    });
   };
 
   const generateRoomCode = (): string | null => {
@@ -154,6 +251,7 @@ function createPvpLanRelayPlugin(): Plugin {
     if (!meta) return;
     socketToMeta.delete(ws);
     socketRateLimiter.delete(meta.peerId);
+    abortClashesForPeer(meta.peerId, 'Đối thủ ngắt kết nối — Hủy Đấu Chiêu an toàn!');
     const room = rooms.get(meta.roomCode);
     if (!room) return;
 
@@ -202,14 +300,20 @@ function createPvpLanRelayPlugin(): Plugin {
   };
 
   const attachRelay = (server: ViteDevServer): void => {
-    // 1) Minimal LAN IP discovery endpoint (no hostname/OS/env disclosure)
+    // 1) Minimal LAN IP discovery endpoint (strict GET only, no hostname/OS/env disclosure)
     server.middlewares.use('/api/lan-info', (req, res) => {
+      if (req.method && req.method !== 'GET') {
+        res.statusCode = 405;
+        res.end();
+        return;
+      }
       const ips = getLanIpv4List();
       const addr = server.httpServer?.address();
       const port = typeof addr === 'object' && addr && 'port' in addr ? addr.port : 3000;
       const primaryIp = ips[0] ?? 'localhost';
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Cache-Control', 'no-store');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
       res.end(
         JSON.stringify({
           ip: primaryIp,
@@ -267,10 +371,61 @@ function createPvpLanRelayPlugin(): Plugin {
       }
       socketRateLimiter.prune(now);
       ipRateLimiter.prune(now);
+      for (const [pairKey, ts] of clashPairDedupe.entries()) {
+        if (now - ts > 8000) clashPairDedupe.delete(pairKey);
+      }
     }, HEARTBEAT_INTERVAL_MS);
+
+    // Authoritative 20Hz Skill Clash sync & resolution tick (works for BOTH OVERWORLD_GLOBAL PK & 1v1 Arena!)
+    const clashTickTimer = setInterval(() => {
+      if (activeClashes.size === 0) return;
+      const now = Date.now();
+      for (const [clashId, session] of activeClashes.entries()) {
+        const elapsed = now - session.startedAt;
+        const timeLeftSec = Math.max(0, (session.durationMs - elapsed) / 1000);
+        // Subtle passive drift from bounded realm power ratio (easily overcome by tapping!)
+        const logDiff = Math.log10(Math.max(1, session.powerA) / Math.max(1, session.powerB));
+        const passiveDrift = Math.max(-0.08, Math.min(0.08, logDiff * 0.045)) * 0.05;
+        session.progress = Math.max(-1, Math.min(1, session.progress + passiveDrift));
+
+        if (timeLeftSec <= 0 || Math.abs(session.progress) >= 1.0 || elapsed >= 5000) {
+          activeClashes.delete(clashId);
+          const aWon = session.progress >= 0;
+          const winnerId = aWon ? session.casterA : session.casterB;
+          const loserId = aWon ? session.casterB : session.casterA;
+          const winnerSlot = worldPeerById.get(winnerId);
+          const loserSlot = worldPeerById.get(loserId);
+          const finalPoint: [number, number, number] = loserSlot
+            ? [loserSlot.x, loserSlot.y + 1.4, loserSlot.z]
+            : session.midpoint;
+          broadcastClashPayload(session, {
+            type: 'CLASH_RESOLVE',
+            clashId,
+            winnerId,
+            loserId,
+            winnerName: aWon ? session.nameA : session.nameB,
+            loserName: aWon ? session.nameB : session.nameA,
+            finalPoint,
+            progress: session.progress,
+            winnerColor: aWon ? session.colorA : session.colorB,
+            loserColor: aWon ? session.colorB : session.colorA,
+            winnerMajor: winnerSlot?.realmIndex ?? 0,
+            powerScore: Math.round(Math.max(session.powerA, session.powerB) * 1.8),
+          });
+        } else {
+          broadcastClashPayload(session, {
+            type: 'CLASH_SYNC',
+            clashId,
+            progress: session.progress,
+            timeLeftSec,
+          });
+        }
+      }
+    }, 50);
 
     server.httpServer?.on('close', () => {
       clearInterval(maintenanceTimer);
+      clearInterval(clashTickTimer);
       wss.close();
     });
 
@@ -283,7 +438,7 @@ function createPvpLanRelayPlugin(): Plugin {
         aliveSockets.set(ws, true);
       });
 
-      sendJson(ws, { type: 'WELCOME', peerId });
+      sendJson(ws, { type: 'WELCOME', peerId, channel: 'OVERWORLD_GLOBAL', onlineCount: worldPeers.size });
 
       ws.on('message', (raw) => {
         const nowMs = Date.now();
@@ -320,7 +475,7 @@ function createPvpLanRelayPlugin(): Plugin {
           return;
         }
 
-        // === OPEN-WORLD LAN SYNC & SERVER-AUTHORITATIVE PK PROTECTION ===
+        // === OPEN-WORLD GLOBAL CHANNEL (OVERWORLD_GLOBAL) SYNC & SERVER-AUTHORITATIVE PK PROTECTION ===
         if (type === 'WORLD_SYNC') {
           const s = (msg.state && typeof msg.state === 'object' ? msg.state : {}) as Record<string, unknown>;
           const x = Number(s.x);
@@ -328,7 +483,8 @@ function createPvpLanRelayPlugin(): Plugin {
           const z = Number(s.z);
           const yaw = Number(s.yaw);
           if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z) || !Number.isFinite(yaw)) return;
-          const isNew = !worldPeers.has(ws);
+          const existingSlot = worldPeers.get(ws);
+          const isNew = !existingSlot;
           const slot: OpenWorldPeerSlot = {
             ws,
             peerId,
@@ -339,64 +495,50 @@ function createPvpLanRelayPlugin(): Plugin {
             x: Math.max(-1300, Math.min(1300, x)),
             y: Math.max(-30, Math.min(450, y)),
             z: Math.max(-1300, Math.min(1300, z)),
+            vx: Number.isFinite(Number(s.vx)) ? Math.max(-500, Math.min(500, Number(s.vx))) : 0,
+            vy: Number.isFinite(Number(s.vy)) ? Math.max(-500, Math.min(500, Number(s.vy))) : 0,
+            vz: Number.isFinite(Number(s.vz)) ? Math.max(-500, Math.min(500, Number(s.vz))) : 0,
             yaw,
             hp: Math.max(0, Math.round(Number(s.hp) || 100)),
             maxHp: Math.max(1, Math.round(Number(s.maxHp) || 100)),
             isFlying: Boolean(s.isFlying),
+            isMoving: Boolean(s.isMoving),
+            isSprinting: Boolean(s.isSprinting),
+            isJumping: Boolean(s.isJumping),
+            isMeditating: Boolean(s.isMeditating),
+            isMounted: Boolean(s.isMounted),
+            phenomenonActive: Boolean(s.phenomenonActive),
             pkEnabled: Boolean(s.pkEnabled),
+            daoPath: sanitizeText(s.daoPath, 20, 'tieu_dao'),
+            flameCount: Math.max(0, Math.min(4, Math.floor(Number(s.flameCount) || 0))),
             swordHex: Math.max(0, Math.min(0xffffff, Math.floor(Number(s.swordHex) || 0x38bdf8))),
             updatedAt: nowMs,
+            lastSkillCastAt: existingSlot?.lastSkillCastAt ?? new Map<string, number>(),
           };
           worldPeers.set(ws, slot);
           worldPeerById.set(peerId, slot);
+          const onlineCount = worldPeers.size;
           if (isNew) {
-            // Send existing peers immediately to newcomer
+            // Send online count + all existing peers immediately to newcomer
+            sendJson(ws, { type: 'OVERWORLD_COUNT', onlineCount, channel: 'OVERWORLD_GLOBAL' });
             for (const other of worldPeers.values()) {
               if (other.ws === ws) continue;
               sendJson(ws, {
                 type: 'WORLD_PEER_UPDATE',
-                peer: {
-                  peerId: other.peerId,
-                  daoName: other.daoName,
-                  realmLabel: other.realmLabel,
-                  realmIndex: other.realmIndex,
-                  isImmortal: other.isImmortal,
-                  x: other.x,
-                  y: other.y,
-                  z: other.z,
-                  yaw: other.yaw,
-                  hp: other.hp,
-                  maxHp: other.maxHp,
-                  isFlying: other.isFlying,
-                  pkEnabled: other.pkEnabled,
-                  swordHex: other.swordHex,
-                },
+                onlineCount,
+                peer: serializePeer(other),
               });
             }
           }
           broadcastWorld(ws, {
             type: 'WORLD_PEER_UPDATE',
-            peer: {
-              peerId: slot.peerId,
-              daoName: slot.daoName,
-              realmLabel: slot.realmLabel,
-              realmIndex: slot.realmIndex,
-              isImmortal: slot.isImmortal,
-              x: slot.x,
-              y: slot.y,
-              z: slot.z,
-              yaw: slot.yaw,
-              hp: slot.hp,
-              maxHp: slot.maxHp,
-              isFlying: slot.isFlying,
-              pkEnabled: slot.pkEnabled,
-              swordHex: slot.swordHex,
-            },
+            onlineCount,
+            peer: serializePeer(slot),
           });
           return;
         }
 
-        if (type === 'WORLD_PK_DAMAGE') {
+        if (type === 'WORLD_PK_DAMAGE' || type === 'PVP_DAMAGE_DEALT') {
           const attacker = worldPeers.get(ws);
           const targetId = typeof msg.targetPeerId === 'string' ? msg.targetPeerId : '';
           const target = worldPeerById.get(targetId);
@@ -421,40 +563,190 @@ function createPvpLanRelayPlugin(): Plugin {
             fromName: attacker.daoName,
             damage: validated.damage,
           });
+          // Confirm hit back to attacker so both screens show crisp floating damage & hit-flash!
+          sendJson(attacker.ws, {
+            type: 'WORLD_PK_HIT_CONFIRM',
+            targetPeerId: target.peerId,
+            amount: validated.damage.amount,
+            isCrit: validated.damage.isCrit,
+            heavy: validated.damage.heavy,
+            x: target.x,
+            y: target.y,
+            z: target.z,
+          });
+          return;
+        }
+
+        if (type === 'WORLD_PK_KO') {
+          const victim = worldPeers.get(ws);
+          if (!victim) return;
+          const killerName = sanitizeText(msg.killerName, 24, 'Tu Sĩ');
+          const killerId = sanitizeText(msg.killerId, 48, '');
+          broadcastWorld(null, {
+            type: 'WORLD_PK_KO',
+            killerId,
+            killerName,
+            victimId: victim.peerId,
+            victimName: victim.daoName,
+          });
           return;
         }
 
         if (type === 'WORLD_SKILL_CAST') {
           const sender = worldPeers.get(ws);
-          if (!sender || !msg.skill || typeof msg.skill !== 'object') return;
-          const sk = msg.skill as Record<string, unknown>;
-          const ox = Number(sk.ox);
-          const oy = Number(sk.oy);
-          const oz = Number(sk.oz);
-          const tx = Number(sk.tx);
-          const ty = Number(sk.ty);
-          const tz = Number(sk.tz);
-          if (![ox, oy, oz, tx, ty, tz].every(Number.isFinite)) return;
+          if (!sender) return;
+          const ctxRes = msg.context
+            ? sanitizeSkillCastContext(msg.context, sender.peerId, sender.isImmortal ? 10 : sender.realmIndex, sender.swordHex)
+            : sanitizeSkillCastContext(msg.skill, sender.peerId, sender.isImmortal ? 10 : sender.realmIndex, sender.swordHex);
+          if (!ctxRes.ok) return;
+          const c = ctxRes.context;
+          // Server-side per-skill minimum cooldown anti-flood for Open-World VFX mirroring!
+          const minCdMs = c.skillId.startsWith('basic') || c.skillId === 'parry' ? 160 : 750;
+          const prevCast = sender.lastSkillCastAt.get(c.skillId) ?? 0;
+          if (nowMs - prevCast < minCdMs) return;
+          sender.lastSkillCastAt.set(c.skillId, nowMs);
+          if (sender.lastSkillCastAt.size > 40) sender.lastSkillCastAt.clear();
           broadcastWorld(ws, {
             type: 'WORLD_SKILL_CAST',
             fromPeerId: sender.peerId,
+            context: c,
             skill: {
-              skillKind: sanitizeText(sk.skillKind, 24, 'basic'),
-              skillId: sanitizeText(sk.skillId, 32, ''),
-              ox,
-              oy,
-              oz,
-              tx,
-              ty,
-              tz,
-              dx: Number.isFinite(Number(sk.dx)) ? Number(sk.dx) : 0,
-              dy: Number.isFinite(Number(sk.dy)) ? Number(sk.dy) : 0,
-              dz: Number.isFinite(Number(sk.dz)) ? Number(sk.dz) : -1,
-              yaw: Number.isFinite(Number(sk.yaw)) ? Number(sk.yaw) : 0,
-              major: sender.realmIndex,
-              colorHex: sender.swordHex,
+              castId: c.castId,
+              skillKind: sanitizeText((msg.skill as Record<string, unknown> | undefined)?.skillKind, 24, 'basic'),
+              skillId: c.skillId,
+              ox: c.origin[0],
+              oy: c.origin[1],
+              oz: c.origin[2],
+              tx: c.aimTarget[0],
+              ty: c.aimTarget[1],
+              tz: c.aimTarget[2],
+              dx: c.direction[0],
+              dy: c.direction[1],
+              dz: c.direction[2],
+              yaw: Math.atan2(c.direction[0], c.direction[2]),
+              major: c.realmIndex,
+              flameCount: c.flameCount,
+              daoPath: c.daoPath,
+              variant: c.variant,
+              colorHex: c.colorHex ?? sender.swordHex,
             },
           });
+          return;
+        }
+
+        // === AUTHORITATIVE 5-STEP SKILL CLASH PROTOCOL (OVERWORLD PK & 1V1 ARENA) ===
+        if (type === 'CLASH_INIT') {
+          const initRes = sanitizeClashInit(msg);
+          if (!initRes.ok) return;
+          const init = initRes.init;
+          const pairKey = [init.castIdA, init.castIdB].sort().join('|');
+          if (clashPairDedupe.has(pairKey)) return;
+
+          // Prevent duplicate clash if either participant is already in a clash
+          for (const existing of activeClashes.values()) {
+            if (
+              existing.casterA === init.casterA ||
+              existing.casterB === init.casterA ||
+              existing.casterA === init.casterB ||
+              existing.casterB === init.casterB
+            ) {
+              return;
+            }
+          }
+
+          let wsA: WebSocket | null = null;
+          let wsB: WebSocket | null = null;
+          let nameA = 'Tu Sĩ A';
+          let nameB = 'Tu Sĩ B';
+          let channel: string = 'OVERWORLD_GLOBAL';
+
+          const meta = socketToMeta.get(ws);
+          if (meta) {
+            const room = rooms.get(meta.roomCode);
+            if (room && room.inMatch && room.host && room.guest) {
+              const isHostA = room.host.peerId === init.casterA;
+              wsA = isHostA ? room.host.ws : room.guest.ws;
+              wsB = isHostA ? room.guest.ws : room.host.ws;
+              nameA = isHostA ? room.host.profile.daoName : room.guest.profile.daoName;
+              nameB = isHostA ? room.guest.profile.daoName : room.host.profile.daoName;
+              channel = room.code;
+            }
+          }
+          if (!wsA || !wsB) {
+            const peerA = worldPeerById.get(init.casterA);
+            const peerB = worldPeerById.get(init.casterB);
+            if (!peerA || !peerB || !peerA.pkEnabled || !peerB.pkEnabled) return;
+            wsA = peerA.ws;
+            wsB = peerB.ws;
+            nameA = peerA.daoName;
+            nameB = peerB.daoName;
+            channel = 'OVERWORLD_GLOBAL';
+          }
+
+          clashPairDedupe.set(pairKey, nowMs);
+          const clashId = `cl_${nowMs.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+          const session: ServerClashSession = {
+            clashId,
+            channel,
+            castIdA: init.castIdA,
+            castIdB: init.castIdB,
+            casterA: init.casterA,
+            casterB: init.casterB,
+            wsA,
+            wsB,
+            nameA,
+            nameB,
+            midpoint: init.midpoint,
+            colorA: init.colorA,
+            colorB: init.colorB,
+            powerA: init.powerA,
+            powerB: init.powerB,
+            skillNameA: init.skillNameA,
+            skillNameB: init.skillNameB,
+            progress: 0,
+            startedAt: nowMs,
+            durationMs: 3500,
+            tapTimestampsA: [],
+            tapTimestampsB: [],
+          };
+          activeClashes.set(clashId, session);
+          broadcastClashPayload(session, {
+            type: 'CLASH_START',
+            clashId,
+            castIdA: session.castIdA,
+            castIdB: session.castIdB,
+            casterA: session.casterA,
+            casterB: session.casterB,
+            nameA: session.nameA,
+            nameB: session.nameB,
+            midpoint: session.midpoint,
+            colorA: session.colorA,
+            colorB: session.colorB,
+            skillNameA: session.skillNameA,
+            skillNameB: session.skillNameB,
+            durationSec: 3.5,
+          });
+          return;
+        }
+
+        if (type === 'CLASH_TAP') {
+          const clashId = typeof msg.clashId === 'string' ? msg.clashId : '';
+          const session = activeClashes.get(clashId);
+          if (!session) return;
+          const isA = session.casterA === peerId;
+          const isB = session.casterB === peerId;
+          if (!isA && !isB) return;
+          // Anti-auto-click: max 15 taps per second per player!
+          const stamps = isA ? session.tapTimestampsA : session.tapTimestampsB;
+          const cutoff = nowMs - 1000;
+          while (stamps.length > 0 && stamps[0] < cutoff) stamps.shift();
+          if (stamps.length >= 15) return;
+          stamps.push(nowMs);
+
+          const delta = isA
+            ? computeClashTapDelta(session.powerA, session.powerB)
+            : -computeClashTapDelta(session.powerB, session.powerA);
+          session.progress = Math.max(-1, Math.min(1, session.progress + delta));
           return;
         }
 
@@ -683,9 +975,13 @@ function createPvpLanRelayPlugin(): Plugin {
           if (res.skill.skillKind === 'rift' || res.skill.skillKind === 'skill3' || res.skill.skillKind === 'xuanthu') {
             selfSlot.lastBlinkMs = nowMs;
           }
+          const ctxRes = msg.context
+            ? sanitizeSkillCastContext(msg.context, selfSlot.peerId, matchMajor, selfSlot.profile.swordHex)
+            : sanitizeSkillCastContext(res.skill, selfSlot.peerId, matchMajor, selfSlot.profile.swordHex);
           sendJson(oppSlot.ws, {
             type: 'SKILL_CAST',
             skill: res.skill,
+            context: ctxRes.ok ? ctxRes.context : undefined,
             fromPeerId: selfSlot.peerId,
             fromRole: meta.role,
           });

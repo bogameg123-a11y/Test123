@@ -538,25 +538,60 @@ function createPvpLanRelayPlugin(): Plugin {
           return;
         }
 
+        if (type === 'PK_TOGGLE') {
+          const nextPk = Boolean(msg.pkEnabled);
+          let slot = worldPeers.get(ws);
+          if (slot) {
+            slot.pkEnabled = nextPk;
+            slot.updatedAt = nowMs;
+            const onlineCount = worldPeers.size;
+            broadcastWorld(ws, {
+              type: 'PK_TOGGLE',
+              peerId: slot.peerId,
+              pkEnabled: slot.pkEnabled,
+            });
+            broadcastWorld(ws, {
+              type: 'WORLD_PEER_UPDATE',
+              onlineCount,
+              peer: serializePeer(slot),
+            });
+          } else {
+            console.warn('[WS-REJECT]', 'pk_toggle_before_world_sync', type);
+          }
+          return;
+        }
+
         if (type === 'WORLD_PK_DAMAGE' || type === 'PVP_DAMAGE_DEALT') {
           const attacker = worldPeers.get(ws);
-          const targetId = typeof msg.targetPeerId === 'string' ? msg.targetPeerId : '';
+          const targetId = typeof msg.targetPeerId === 'string' ? msg.targetPeerId : typeof msg.targetId === 'string' ? msg.targetId : '';
           const target = worldPeerById.get(targetId);
-          if (!attacker || !target || attacker.ws === target.ws) return;
+          if (!attacker || !target || attacker.ws === target.ws) {
+            console.warn('[WS-REJECT]', 'pk_damage_missing_peer', type, { peerId, targetId });
+            return;
+          }
           // STRICT SERVER-SIDE PEACE PROTECTION LAW:
           if (!attacker.pkEnabled || !target.pkEnabled) {
+            console.warn('[WS-REJECT]', 'peace_protection_blocked', type, {
+              attackerPk: attacker.pkEnabled,
+              targetPk: target.pkEnabled,
+            });
             sendJson(ws, {
               type: 'WORLD_PK_BLOCKED',
               targetPeerId: target.peerId,
               x: target.x,
               y: target.y,
               z: target.z,
-              reason: 'Hòa Bình Bảo Hộ',
+              reason: !attacker.pkEnabled
+                ? 'Hãy bật nút PK góc dưới trái để giao chiến!'
+                : 'Đối phương đang tắt PK (Hòa Bình)',
             });
             return;
           }
           const validated = validateDamageEvent(msg.damage, attacker.realmIndex, attacker.isImmortal, 0);
-          if (!validated.ok) return;
+          if (!validated.ok) {
+            console.warn('[WS-REJECT]', validated.reason, type);
+            return;
+          }
           sendJson(target.ws, {
             type: 'WORLD_PK_DAMAGE',
             fromPeerId: attacker.peerId,
@@ -594,16 +629,25 @@ function createPvpLanRelayPlugin(): Plugin {
 
         if (type === 'WORLD_SKILL_CAST') {
           const sender = worldPeers.get(ws);
-          if (!sender) return;
+          if (!sender) {
+            console.warn('[WS-REJECT]', 'world_skill_cast_before_world_sync', type);
+            return;
+          }
           const ctxRes = msg.context
             ? sanitizeSkillCastContext(msg.context, sender.peerId, sender.isImmortal ? 10 : sender.realmIndex, sender.swordHex)
             : sanitizeSkillCastContext(msg.skill, sender.peerId, sender.isImmortal ? 10 : sender.realmIndex, sender.swordHex);
-          if (!ctxRes.ok) return;
+          if (!ctxRes.ok) {
+            console.warn('[WS-REJECT]', ctxRes.reason, type);
+            return;
+          }
           const c = ctxRes.context;
-          // Server-side per-skill minimum cooldown anti-flood for Open-World VFX mirroring!
-          const minCdMs = c.skillId.startsWith('basic') || c.skillId === 'parry' ? 160 : 750;
+          // Server-side per-skill minimum cooldown anti-flood for Open-World VFX mirroring (permissive for rapid combos)
+          const minCdMs = c.skillId.startsWith('basic') || c.skillId === 'parry' ? 110 : 280;
           const prevCast = sender.lastSkillCastAt.get(c.skillId) ?? 0;
-          if (nowMs - prevCast < minCdMs) return;
+          if (nowMs - prevCast < minCdMs) {
+            console.warn('[WS-REJECT]', `world_skill_cooldown_${c.skillId}`, type);
+            return;
+          }
           sender.lastSkillCastAt.set(c.skillId, nowMs);
           if (sender.lastSkillCastAt.size > 40) sender.lastSkillCastAt.clear();
           broadcastWorld(ws, {
@@ -971,13 +1015,20 @@ function createPvpLanRelayPlugin(): Plugin {
         if (type === 'SKILL_CAST') {
           const matchMajor = getMatchEffectiveMajor(room, selfSlot);
           const res = validateSkillCast(msg.skill, selfSlot.lastSkillAt, nowMs, matchMajor);
-          if (!res.ok) return;
-          if (res.skill.skillKind === 'rift' || res.skill.skillKind === 'skill3' || res.skill.skillKind === 'xuanthu') {
+          if (!res.ok) {
+            const sk = (msg.skill && typeof msg.skill === 'object' ? msg.skill : {}) as Record<string, unknown>;
+            console.warn('[WS-REJECT]', res.reason, type, sk.skillId ?? sk.skillKind);
+            return;
+          }
+          if (res.skill.skillKind === 'rift' || res.skill.skillKind === 'skill3' || res.skill.skillKind === 'xuanthu' || res.skill.skillKind === 'time_rewind') {
             selfSlot.lastBlinkMs = nowMs;
           }
           const ctxRes = msg.context
             ? sanitizeSkillCastContext(msg.context, selfSlot.peerId, matchMajor, selfSlot.profile.swordHex)
             : sanitizeSkillCastContext(res.skill, selfSlot.peerId, matchMajor, selfSlot.profile.swordHex);
+          if (!ctxRes.ok) {
+            console.warn('[WS-REJECT]', ctxRes.reason, type);
+          }
           sendJson(oppSlot.ws, {
             type: 'SKILL_CAST',
             skill: res.skill,
@@ -993,7 +1044,10 @@ function createPvpLanRelayPlugin(): Plugin {
           const isImmortal = room.config.mode === 'real' && selfSlot.profile.isImmortal;
           const ascCount = room.config.mode === 'real' ? selfSlot.profile.ascensionCount : 0;
           const res = validateDamageEvent(msg.damage, matchMajor, isImmortal, ascCount);
-          if (!res.ok) return;
+          if (!res.ok) {
+            console.warn('[WS-REJECT]', res.reason, type);
+            return;
+          }
           sendJson(oppSlot.ws, {
             type: 'DAMAGE_EVENT',
             damage: res.damage,
